@@ -42,6 +42,16 @@ Ctrl+C stops the hotspot and removes the temporary interface, the script's firew
 
 ## Troubleshooting
 
+- If your router uses the same Wi‑Fi name for both bands, you can pin the uplink profile to 2.4 GHz with NetworkManager. Run this from the host's local terminal because it reconnects Wi‑Fi. Replace `WIFI_INTERFACE` with the interface you pass to `--wifi`.
+
+  ```sh
+  wifi=WIFI_INTERFACE
+  wifi_profile=$(nmcli --escape no -g GENERAL.CONNECTION device show "$wifi")
+  sudo nmcli connection modify id "$wifi_profile" wifi.band bg &&
+  sudo nmcli connection up id "$wifi_profile" ifname "$wifi"
+  ```
+
+  To allow either band again, set `wifi.band` to `""` and reconnect the profile.
 - If `hostapd` cannot start on a shared radio, run `iw list` and check that `managed` and `AP` appear in the same valid interface combination. A channel marked `no IR` cannot be used to start a hotspot while that restriction is in effect.
-- If the client joins without a DHCP lease or internet access, check the terminal output. Existing UFW, firewalld, or nftables input rules can still block DHCP and intercepted packets on `wsap0`. The script installs its own rules without editing existing firewall chains.
+- When UFW's IPv4 input rules are active, the script adds temporary exceptions for DHCP and intercepted proxy packets on `wsap0`. The hotspot's firewall still blocks direct forwarding. If you reload UFW, restart the hotspot to reapply those exceptions. Other host firewall rules can still block client traffic.
 - If the default `10.66.77.0/24` overlaps an existing route, choose an unused subnet with `--subnet`.

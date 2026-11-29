@@ -61,7 +61,9 @@ def wifi_channel(wifi, requested):
             if requested is None or requested == channel:
                 return channel
             raise ValueError(f"{wifi} is connected on channel {channel}. Use that hotspot channel.")
-    raise ValueError(f"{wifi} must have a 2.4 GHz uplink for a shared radio. "
+    uplink = f"{wifi} is connected at {match[1]} MHz. " if match else ""
+    raise ValueError(f"{uplink}A shared radio requires a 2.4 GHz uplink. "
+                     "See the README to select 2.4 GHz with NetworkManager. "
                      "Use another Wi-Fi adapter or a wired uplink with the radio disconnected.")
 
 
@@ -179,6 +181,33 @@ def remove_firewall():
     run("nft", "delete", "table", "inet", TABLE)
 
 
+def remove_ufw_exception(iptables, rule):
+    result = run(*iptables, "-D", "INPUT", *rule, check=False)
+    if result.returncode != 0:
+        # A UFW reload may have removed the rule already.
+        if run(*iptables, "-C", "INPUT", *rule, check=False).returncode != 1:
+            result.check_returncode()
+
+
+def add_ufw_exceptions(cleanup, subnet):
+    if not shutil.which("iptables"):
+        return
+    iptables = ("iptables", "-w", "5")
+    if run(*iptables, "-C", "INPUT", "-j", "ufw-before-input", check=False).returncode != 0:
+        return
+
+    # UFW's input chain must also accept these packets. The nftables guard still applies.
+    dhcp = ("-p", "udp", "--sport", "68", "--dport", "67")
+    for match in (
+        (*dhcp, "-d", str(subnet[1])),
+        (*dhcp, "-d", "255.255.255.255"),
+        ("-s", str(subnet), "-m", "mark", "--mark", f"{MARK}/{MARK}"),
+    ):
+        rule = ("-i", AP, *match, "-m", "comment", "--comment", TABLE, "-j", "ACCEPT")
+        run(*iptables, "-I", "INPUT", *rule)
+        cleanup.callback(remove_ufw_exception, iptables, rule)
+
+
 def remove_ap():
     if interface_exists(AP):
         run("iw", "dev", AP, "del")
@@ -208,6 +237,7 @@ def run_hotspot(args, directory, subnet, channel, stopped):
         # Install the traffic guard before the AP exists. Tear down the AP first.
         run("nft", "-f", firewall)
         cleanup.callback(remove_firewall)
+        add_ufw_exceptions(cleanup, subnet)
         run("iw", "dev", args.wifi, "interface", "add", AP, "type", "__ap")
         cleanup.callback(remove_ap)
         if shutil.which("nmcli") and run("nmcli", "-t", "-f", "RUNNING", "general",
