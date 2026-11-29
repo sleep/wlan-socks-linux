@@ -1,0 +1,36 @@
+# SOCKS5 Wi-Fi hotspot for Linux
+
+`wlan-socks` starts a 2.4 GHz WPA2 hotspot. Clients join normally and get an IPv4 address over DHCP. The gateway sends TCP through your SOCKS5 proxy and sends regular DNS queries to Cloudflare DNS-over-HTTPS through that same proxy. It blocks direct forwarding from the hotspot, including when the upstream proxy is unavailable. IPv6 and ICMP are blocked. Non-DNS UDP is blocked by default. Add `--udp` if your SOCKS5 server supports `UDP ASSOCIATE`.
+
+## Set up
+
+Use Linux with Python 3, `ip`, `iw`, `nft`, `hostapd`, `hostapd_cli`, `dnsmasq`, and [sing-box 1.12 or newer](https://sing-box.sagernet.org/installation/package-manager/). On Debian or Ubuntu, install the other dependencies with this command.
+
+```sh
+sudo apt install python3 iproute2 iw nftables hostapd dnsmasq-base ca-certificates
+```
+
+For a wired uplink, connect the host to Ethernet and disconnect the hotspot’s Wi‑Fi adapter from any upstream network. For a Wi‑Fi uplink on the same radio, connect the host to a 2.4 GHz network first. The hotspot follows its channel. With two Wi‑Fi adapters, pass the disconnected adapter’s interface to `--wifi` and leave the other connected. The script creates a virtual AP interface named `wsap0` in all three cases.
+
+Find the Wi‑Fi interface with `iw dev`. Replace `WIFI_INTERFACE` and `proxy.example.com` with your interface and SOCKS5 endpoint.
+
+```sh
+sudo ./wlan-socks --wifi WIFI_INTERFACE --ssid SOCKS-Test \
+  --proxy-host proxy.example.com --proxy-port 1080
+```
+
+The script prompts for the hotspot passphrase. Add `--proxy-user YOUR_USER` if the proxy requires authentication. The script then prompts for its password. An IP address for `--proxy-host` avoids a startup DNS lookup on the host. Use `./wlan-socks --help` for channel, country, and subnet options.
+
+## Test from a client
+
+1. Join `SOCKS-Test` on a second device. Disable mobile data and any client VPN during the test so the device uses Wi‑Fi.
+2. Open `https://api.ipify.org`, or run `curl --noproxy '*' --max-time 10 https://api.ipify.org`. Expect the SOCKS5 proxy's public egress IP. For a proxy without authentication, you can check the expected IP from the host with `curl --proxy socks5h://proxy.example.com:1080 https://api.ipify.org`.
+3. To test that a proxy outage blocks internet access, stop the script with Ctrl+C and rerun it with an unreachable endpoint, such as `--proxy-host 127.0.0.1 --proxy-port 1` if that port is unused. Rejoin the hotspot. The client should still get a DHCP lease and its internet requests should fail.
+
+Ctrl+C stops the hotspot and removes the temporary interface, the script's firewall rules, and its policy route. If the script is killed with `SIGKILL` or reports leftover state after a failed cleanup, reboot before retrying.
+
+## Troubleshooting
+
+- If `hostapd` cannot start on a shared radio, run `iw list` and check that `managed` and `AP` appear in the same valid interface combination. A channel marked `no IR` cannot be used to start a hotspot while that restriction is in effect.
+- If the client joins without a DHCP lease or internet access, check the terminal output. Existing UFW, firewalld, or nftables input rules can still block DHCP and intercepted packets on `wsap0`. The script installs its own rules without editing existing firewall chains.
+- If the default `10.66.77.0/24` overlaps an existing route, choose an unused subnet with `--subnet`.

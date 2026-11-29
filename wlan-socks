@@ -1,0 +1,336 @@
+#!/usr/bin/python3 -I
+"""Run an IPv4 Wi-Fi hotspot whose clients use a SOCKS5 proxy."""
+
+import argparse
+from contextlib import ExitStack
+import fcntl
+import getpass
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+from threading import Event
+import time
+import warnings
+
+
+AP = "wsap0"
+TABLE = "wlan_socks"
+ROUTE_TABLE = "41657"
+RULE_PRIORITY = "10557"
+MARK = "0x40000000"
+TPROXY_PORT = 32157
+
+
+def run(*args, check=True):
+    return subprocess.run(args, check=check, capture_output=True, text=True, timeout=15)
+
+
+def interface_exists(name):
+    return Path("/sys/class/net", name).exists()
+
+
+def resolve_proxy(host, port):
+    addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    address = addresses[0][4][0]
+    if "%" in address or (addresses[0][0] == socket.AF_INET6 and addresses[0][4][3]):
+        raise ValueError("Use a SOCKS5 endpoint without an IPv6 scope ID.")
+    return address
+
+
+def wifi_channel(wifi, requested):
+    info = run("iw", "dev", wifi, "info").stdout
+    if not re.search(r"^\s*type managed$", info, re.MULTILINE):
+        raise ValueError(f"{wifi} must be a Wi-Fi interface in managed mode.")
+    link = run("iw", "dev", wifi, "link").stdout
+    match = re.search(r"^\s*freq:\s+(\d+)", link, re.MULTILINE)
+    if link.startswith("Not connected"):
+        return requested or 6
+    if match:
+        freq = int(match[1])
+        if 2412 <= freq <= 2472 and (freq - 2407) % 5 == 0:
+            channel = (freq - 2407) // 5
+            if requested is None or requested == channel:
+                return channel
+            raise ValueError(f"{wifi} is connected on channel {channel}. Use that hotspot channel.")
+    raise ValueError(f"{wifi} must have a 2.4 GHz uplink for a shared radio. "
+                     "Use another Wi-Fi adapter or a wired uplink with the radio disconnected.")
+
+
+def check_network(subnet):
+    if interface_exists(AP) or run("nft", "list", "table", "inet", TABLE, check=False).returncode == 0:
+        raise ValueError(f"{AP} or the {TABLE} firewall table already exists. See the README.")
+    routes = json.loads(run("ip", "-j", "-4", "route", "show", "table", "all").stdout)
+    for route in routes:
+        if str(route.get("table")) == ROUTE_TABLE:
+            raise ValueError(f"IP routing table {ROUTE_TABLE} is already in use.")
+        destination = route.get("dst", "default")
+        if destination != "default" and subnet.overlaps(ipaddress.IPv4Network(destination, strict=False)):
+            raise ValueError(f"Hotspot subnet {subnet} overlaps route {destination}. Choose --subnet.")
+    rules = json.loads(run("ip", "-j", "-4", "rule", "show").stdout)
+    if any(str(rule.get("priority")) == RULE_PRIORITY or str(rule.get("table")) == ROUTE_TABLE
+           for rule in rules):
+        raise ValueError("The hotspot's IP policy routing priority or table is already in use.")
+
+
+def proxy_config(args, address, password):
+    outbound = {"type": "socks", "tag": "upstream", "version": "5",
+                "server": address, "server_port": args.proxy_port}
+    if args.proxy_user is not None:
+        outbound.update(username=args.proxy_user, password=password)
+    if not args.udp:
+        outbound["network"] = "tcp"
+    return {
+        "log": {"level": "warn"},
+        "inbounds": [{"type": "tproxy", "listen": "127.0.0.1", "listen_port": TPROXY_PORT}],
+        "outbounds": [outbound],
+        "dns": {
+            "servers": [{"type": "https", "tag": "proxied-dns", "server": "1.1.1.1",
+                         "tls": {"server_name": "cloudflare-dns.com"}, "detour": "upstream"}],
+            "final": "proxied-dns",
+            "strategy": "ipv4_only",
+        },
+        "route": {"rules": [{"port": 53, "action": "hijack-dns"}], "final": "upstream"},
+    }
+
+
+def firewall_rules(subnet, udp):
+    gateway = subnet[1]
+    dhcp = f"ip daddr {{ {gateway}, 255.255.255.255 }} udp sport 68 udp dport 67"
+    intercept = f"tproxy ip to 127.0.0.1:{TPROXY_PORT} meta mark set meta mark | {MARK} accept"
+    protocols = "{ tcp, udp }" if udp else "tcp"
+    return f"""table inet {TABLE} {{
+    chain prerouting {{
+        type filter hook prerouting priority mangle; policy accept;
+        iifname "{AP}" jump hotspot
+    }}
+    chain hotspot {{
+        {dhcp} accept
+        meta nfproto != ipv4 drop
+        ip saddr != {subnet} drop
+        fib daddr type {{ broadcast, multicast }} drop
+        meta l4proto {{ tcp, udp }} th dport 53 {intercept}
+        fib daddr type local drop
+        meta l4proto {protocols} {intercept}
+        counter drop
+    }}
+    chain input {{
+        type filter hook input priority filter; policy accept;
+        iifname "{AP}" {dhcp} accept
+        iifname "{AP}" meta mark & {MARK} == {MARK} accept
+        iifname "{AP}" counter drop
+    }}
+    chain forward {{
+        type filter hook forward priority filter; policy accept;
+        iifname "{AP}" counter drop
+        oifname "{AP}" counter drop
+    }}
+    chain output {{
+        type filter hook output priority filter; policy accept;
+        oifname "{AP}" meta nfproto ipv6 drop
+    }}
+}}
+"""
+
+
+def write_configs(directory, args, subnet, channel, ssid, psk, proxy_ip, password):
+    gateway = subnet[1]
+    (directory / "sing-box.json").write_text(json.dumps(proxy_config(args, proxy_ip, password)))
+    (directory / "firewall.nft").write_text(firewall_rules(subnet, args.udp))
+    (directory / "dnsmasq.conf").write_text(f"""port=0
+interface={AP}
+except-interface=lo
+bind-interfaces
+pid-file={directory / 'dnsmasq.pid'}
+dhcp-authoritative
+leasefile-ro
+dhcp-range={subnet[20]},{subnet[240]},{subnet.netmask},1h
+dhcp-option=option:router,{gateway}
+dhcp-option=option:dns-server,{gateway}
+""")
+    country = f"country_code={args.country}\nieee80211d=1\n" if args.country else ""
+    (directory / "hostapd.conf").write_text(f"""interface={AP}
+driver=nl80211
+ctrl_interface={directory / 'hostapd'}
+ssid2={ssid.hex()}
+{country}hw_mode=g
+channel={channel}
+ieee80211n=1
+wmm_enabled=1
+ap_isolate=1
+wpa=2
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+wpa_psk={psk}
+""")
+
+
+def remove_firewall():
+    if interface_exists(AP):
+        raise RuntimeError(f"{AP} still exists. The firewall has been left in place.")
+    run("nft", "delete", "table", "inet", TABLE)
+
+
+def remove_ap():
+    if interface_exists(AP):
+        run("iw", "dev", AP, "del")
+
+
+def stop_process(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def run_hotspot(args, directory, subnet, channel, stopped):
+    route = ("local", "0.0.0.0/0", "dev", "lo", "table", ROUTE_TABLE)
+    rule = ("priority", RULE_PRIORITY, "iif", AP, "fwmark", f"{MARK}/{MARK}", "lookup", ROUTE_TABLE)
+    config = directory / "sing-box.json"
+    firewall = directory / "firewall.nft"
+    run("sing-box", "check", "-c", config)
+    run("dnsmasq", "--test", f"--conf-file={directory / 'dnsmasq.conf'}")
+    if stopped.is_set():
+        return
+
+    with ExitStack() as cleanup:
+        # Install the traffic guard before the AP exists. Tear down the AP first.
+        run("nft", "-f", firewall)
+        cleanup.callback(remove_firewall)
+        run("iw", "dev", args.wifi, "interface", "add", AP, "type", "__ap")
+        cleanup.callback(remove_ap)
+        if shutil.which("nmcli") and run("nmcli", "-t", "-f", "RUNNING", "general",
+                                         check=False).stdout.strip() == "running":
+            run("nmcli", "--wait", "5", "device", "set", AP, "managed", "no")
+
+        run("ip", "-4", "route", "add", *route)
+        cleanup.callback(run, "ip", "-4", "route", "del", *route)
+        run("ip", "-4", "rule", "add", *rule)
+        cleanup.callback(run, "ip", "-4", "rule", "del", *rule)
+        run("ip", "-4", "addr", "add", f"{subnet[1]}/{subnet.prefixlen}",
+            "broadcast", "+", "dev", AP)
+        run("ip", "link", "set", "dev", AP, "up")
+
+        children = []
+        for command in (
+            ("sing-box", "run", "-c", config),
+            ("dnsmasq", "--keep-in-foreground", "--log-facility=-",
+             f"--conf-file={directory / 'dnsmasq.conf'}"),
+            ("hostapd", directory / "hostapd.conf"),
+        ):
+            if stopped.is_set():
+                return
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True)
+            cleanup.callback(stop_process, process)
+            children.append(process)
+
+        deadline = time.monotonic() + 15
+        ready = False
+        while not stopped.is_set():
+            for process in children:
+                code = process.poll()
+                if code is not None:
+                    raise RuntimeError(f"{process.args[0]} stopped with exit code {code}. See output above.")
+            if not ready:
+                status = run("hostapd_cli", "-p", directory / "hostapd", "-i", AP, "status", check=False)
+                if "state=ENABLED" in status.stdout.splitlines():
+                    print(f"Hotspot {args.ssid!r} up on {AP}, channel {channel}. "
+                          f"Gateway {subnet[1]}. Press Ctrl+C to stop.", flush=True)
+                    ready = True
+                elif time.monotonic() >= deadline:
+                    raise RuntimeError("The Wi-Fi access point did not start. Check hostapd output above.")
+            stopped.wait(0.25)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--wifi", metavar="WIFI_INTERFACE", required=True,
+                        help="existing Wi-Fi interface (see iw dev)")
+    parser.add_argument("--proxy-host", required=True, help="SOCKS5 server hostname or IP address")
+    parser.add_argument("--proxy-port", type=int, default=1080)
+    parser.add_argument("--proxy-user", help="SOCKS5 username. Prompts for its password.")
+    parser.add_argument("--ssid", default="SOCKS Hotspot")
+    parser.add_argument("--country", help="two-letter Wi-Fi regulatory country code, e.g. GB")
+    parser.add_argument("--channel", type=int, choices=range(1, 14),
+                        help="2.4 GHz channel, defaults to the uplink channel or 6")
+    parser.add_argument("--subnet", type=ipaddress.IPv4Network, default="10.66.77.0/24",
+                        help="unused IPv4 /24, defaults to %(default)s")
+    parser.add_argument("--udp", action="store_true", help="relay other UDP via SOCKS5 UDP ASSOCIATE")
+    args = parser.parse_args()
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}", args.wifi) or args.wifi == AP:
+        parser.error("invalid Wi-Fi interface name")
+    if not 1 <= args.proxy_port <= 65535:
+        parser.error("--proxy-port must be 1–65535")
+    if args.proxy_user is not None and not 1 <= len(args.proxy_user.encode()) <= 255:
+        parser.error("--proxy-user must be 1–255 bytes")
+    if not 1 <= len(args.ssid.encode()) <= 32:
+        parser.error("--ssid must be 1–32 bytes in UTF-8")
+    if args.country and not re.fullmatch(r"[A-Z]{2}", args.country):
+        parser.error("--country must be two uppercase letters")
+    if args.subnet.prefixlen != 24:
+        parser.error("--subnet must be an IPv4 /24")
+    return args
+
+
+def main():
+    args = parse_args()
+    if sys.platform != "linux" or os.geteuid() != 0:
+        raise ValueError("Run this script as root on Linux (for example with sudo).")
+    required = ("ip", "iw", "nft", "hostapd", "hostapd_cli", "dnsmasq", "sing-box")
+    missing = [name for name in required if not shutil.which(name)]
+    if missing:
+        raise ValueError("Missing commands: " + ", ".join(missing))
+
+    os.umask(0o077)
+    with open("/run/wlan-socks.lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Another wlan-socks instance is running.") from None
+        check_network(args.subnet)
+        channel = wifi_channel(args.wifi, args.channel)
+        proxy_ip = resolve_proxy(args.proxy_host, args.proxy_port)
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        wifi_password = getpass.getpass("Hotspot WPA2 passphrase: ")
+        if not 8 <= len(wifi_password) <= 63 or not all(" " <= c <= "~" for c in wifi_password):
+            raise ValueError("The WPA2 passphrase must contain 8–63 printable ASCII characters.")
+        ssid = args.ssid.encode()
+        psk = hashlib.pbkdf2_hmac("sha1", wifi_password.encode(), ssid, 4096, 32).hex()
+        proxy_password = None
+        if args.proxy_user is not None:
+            proxy_password = getpass.getpass("SOCKS5 password: ")
+            if not 1 <= len(proxy_password.encode()) <= 255:
+                raise ValueError("The SOCKS5 password must be 1–255 bytes.")
+
+        stopped = Event()
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(signum, lambda *_: stopped.set())
+        with tempfile.TemporaryDirectory(prefix="wlan-socks-", dir="/run") as path:
+            directory = Path(path)
+            write_configs(directory, args, args.subnet, channel, ssid, psk, proxy_ip, proxy_password)
+            run_hotspot(args, directory, args.subnet, channel, stopped)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (EOFError, getpass.GetPassWarning):
+        sys.exit("wlan-socks: A terminal is required to enter passwords securely.")
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or error.stdout or "").strip()
+        sys.exit(f"wlan-socks: {error}" + (f"\n{detail}" if detail else ""))
+    except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+        sys.exit(f"wlan-socks: {error}")
