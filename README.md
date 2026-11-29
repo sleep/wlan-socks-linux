@@ -23,7 +23,14 @@ sudo ./wlan-socks --wifi WIFI_INTERFACE --ssid SOCKS-Test \
   --proxy-host proxy.example.com --proxy-port 1080
 ```
 
-The script prompts for the hotspot passphrase. Add `--proxy-user YOUR_USER` if the proxy requires authentication. The script then prompts for its password. An IP address for `--proxy-host` avoids a startup DNS lookup on the host. Use `./wlan-socks --help` for channel, country, and subnet options.
+For an authenticated proxy, you can paste the endpoint and credentials together.
+
+```sh
+sudo ./wlan-socks --wifi WIFI_INTERFACE --ssid SOCKS-Test \
+  --proxy 'hostname.com:10018:user:pass'
+```
+
+Put brackets around an IPv6 address in `--proxy`, for example `[2001:db8::1]:10018:user:pass`. The script prompts for the hotspot passphrase in either form. To keep the proxy password out of shell history and process arguments, use `--proxy-host` with `--proxy-user YOUR_USER` and enter the password at the prompt. An IP address for the proxy avoids a startup DNS lookup on the host. Use `./wlan-socks --help` for channel, country, and subnet options.
 
 ## Test from a client
 

@@ -253,12 +253,26 @@ def run_hotspot(args, directory, subnet, channel, stopped):
             stopped.wait(0.25)
 
 
+def parse_proxy(value):
+    match = re.fullmatch(r"(\[[^\[\]\s]+\]|[^:\[\]\s]+):([0-9]{1,5}):([^:]+):(.+)",
+                         value, re.DOTALL)
+    if match is None:
+        raise argparse.ArgumentTypeError("expected HOST:PORT:USER:PASS, with brackets around IPv6 addresses")
+    host, port, user, password = match.groups()
+    if host.startswith("["):
+        host = host[1:-1]
+    return host, int(port), user, password
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wifi", metavar="WIFI_INTERFACE", required=True,
                         help="existing Wi-Fi interface (see iw dev)")
-    parser.add_argument("--proxy-host", required=True, help="SOCKS5 server hostname or IP address")
-    parser.add_argument("--proxy-port", type=int, default=1080)
+    proxy = parser.add_mutually_exclusive_group(required=True)
+    proxy.add_argument("--proxy", type=parse_proxy, metavar="HOST:PORT:USER:PASS",
+                       help="SOCKS5 endpoint and credentials, with brackets around IPv6 addresses")
+    proxy.add_argument("--proxy-host", help="SOCKS5 server hostname or IP address")
+    parser.add_argument("--proxy-port", type=int, help="SOCKS5 port (default: 1080)")
     parser.add_argument("--proxy-user", help="SOCKS5 username. Prompts for its password.")
     parser.add_argument("--ssid", default="SOCKS Hotspot")
     parser.add_argument("--country", help="two-letter Wi-Fi regulatory country code, e.g. GB")
@@ -268,12 +282,21 @@ def parse_args():
                         help="unused IPv4 /24, defaults to %(default)s")
     parser.add_argument("--udp", action="store_true", help="relay other UDP via SOCKS5 UDP ASSOCIATE")
     args = parser.parse_args()
+    args.proxy_password = None
+    if args.proxy is not None:
+        if args.proxy_port is not None or args.proxy_user is not None:
+            parser.error("--proxy cannot be combined with --proxy-port or --proxy-user")
+        args.proxy_host, args.proxy_port, args.proxy_user, args.proxy_password = args.proxy
+        if not 1 <= len(args.proxy_password.encode()) <= 255:
+            parser.error("SOCKS5 password must be 1–255 bytes")
+    elif args.proxy_port is None:
+        args.proxy_port = 1080
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}", args.wifi) or args.wifi == AP:
         parser.error("invalid Wi-Fi interface name")
     if not 1 <= args.proxy_port <= 65535:
-        parser.error("--proxy-port must be 1–65535")
+        parser.error("SOCKS5 port must be 1–65535")
     if args.proxy_user is not None and not 1 <= len(args.proxy_user.encode()) <= 255:
-        parser.error("--proxy-user must be 1–255 bytes")
+        parser.error("SOCKS5 username must be 1–255 bytes")
     if not 1 <= len(args.ssid.encode()) <= 32:
         parser.error("--ssid must be 1–32 bytes in UTF-8")
     if args.country and not re.fullmatch(r"[A-Z]{2}", args.country):
@@ -307,8 +330,8 @@ def main():
             raise ValueError("The WPA2 passphrase must contain 8–63 printable ASCII characters.")
         ssid = args.ssid.encode()
         psk = hashlib.pbkdf2_hmac("sha1", wifi_password.encode(), ssid, 4096, 32).hex()
-        proxy_password = None
-        if args.proxy_user is not None:
+        proxy_password = args.proxy_password
+        if args.proxy_user is not None and proxy_password is None:
             proxy_password = getpass.getpass("SOCKS5 password: ")
             if not 1 <= len(proxy_password.encode()) <= 255:
                 raise ValueError("The SOCKS5 password must be 1–255 bytes.")
