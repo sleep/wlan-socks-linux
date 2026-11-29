@@ -4,11 +4,15 @@
 
 ## Set up
 
-Use Linux with Python 3, `ip`, `iw`, `nft`, `hostapd`, `hostapd_cli`, `dnsmasq`, and [sing-box 1.12 or newer](https://sing-box.sagernet.org/installation/package-manager/). On Debian or Ubuntu, install the other dependencies with this command.
+On Debian, Ubuntu, or a Debian-based distribution, run this from the repository checkout to install all dependencies.
 
 ```sh
-sudo apt install python3 iproute2 iw nftables hostapd dnsmasq-base ca-certificates
+sudo ./install.sh
 ```
+
+The installer configures the [official SagerNet APT repository](https://sing-box.sagernet.org/installation/package-manager/#repository-installation) for sing-box.
+
+For a manual setup, install Python 3, `ip`, `iw`, `nft`, `hostapd`, `hostapd_cli`, `dnsmasq`, CA certificates, and sing-box 1.12 or newer.
 
 For a wired uplink, connect the host to Ethernet and disconnect the hotspot’s Wi‑Fi adapter from any upstream network. For a Wi‑Fi uplink on the same radio, connect the host to a 2.4 GHz network first. The hotspot follows its channel. With two Wi‑Fi adapters, pass the disconnected adapter’s interface to `--wifi` and leave the other connected. The script creates a virtual AP interface named `wsap0` in all three cases.
 
