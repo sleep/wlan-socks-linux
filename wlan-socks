@@ -213,6 +213,8 @@ def run_hotspot(args, directory, subnet, channel, stopped):
         if shutil.which("nmcli") and run("nmcli", "-t", "-f", "RUNNING", "general",
                                          check=False).stdout.strip() == "running":
             run("nmcli", "--wait", "5", "device", "set", AP, "managed", "no")
+            # NetworkManager may have switched the new interface to client mode.
+            run("iw", "dev", AP, "set", "type", "__ap")
 
         run("ip", "-4", "route", "add", *route)
         cleanup.callback(run, "ip", "-4", "route", "del", *route)
