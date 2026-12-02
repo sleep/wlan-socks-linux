@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Run an IPv4 Wi-Fi hotspot whose clients use a SOCKS5 proxy."""
+"""Run an IPv4 Wi-Fi hotspot whose clients use a SOCKS5 proxy or a WireGuard exit."""
 
 import argparse
 from contextlib import ExitStack
@@ -23,11 +23,14 @@ import warnings
 
 
 AP = "wsap0"
+WG = "wsw0"
 TABLE = "wlan_socks"
 ROUTE_TABLE = "41657"
 RULE_PRIORITY = "10557"
 MARK = "0x40000000"
 TPROXY_PORT = 32157
+WG_QUICK_ONLY = {"table", "saveconfig"}
+WG_QUICK_HOOKS = {"preup", "postup", "predown", "postdown"}
 
 
 def run(*args, check=True):
@@ -67,7 +70,55 @@ def wifi_channel(wifi, requested):
                      "Use another Wi-Fi adapter or a wired uplink with the radio disconnected.")
 
 
-def check_network(subnet):
+def parse_wireguard(path):
+    """Split a wg-quick config into wg(8) settings plus the IPv4 addresses, DNS and MTU it names."""
+    settings, addresses, dns, mtu, section = [], [], [], 1420, None
+    for raw in path.read_text().splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("["):
+            section = line.lower()
+            settings.append(line)
+            continue
+        key, sep, value = line.partition("=")
+        key, value = key.strip().lower(), value.strip()
+        if not sep:
+            raise ValueError(f"{path}: cannot parse line {raw!r}")
+        if section != "[interface]" or key not in {"address", "dns", "mtu"} | WG_QUICK_ONLY | WG_QUICK_HOOKS:
+            settings.append(line)
+        elif key in WG_QUICK_HOOKS:
+            raise ValueError(f"{path}: {key} hooks are not supported")
+        elif key == "address":
+            for item in value.split(","):
+                interface = ipaddress.ip_interface(item.strip())
+                if interface.version == 4:
+                    addresses.append(interface)
+        elif key == "dns":
+            for item in value.split(","):
+                try:
+                    server = ipaddress.ip_address(item.strip())
+                except ValueError:
+                    continue
+                if server.version == 4:
+                    dns.append(server)
+        elif key == "mtu":
+            mtu = int(value)
+            if not 1280 <= mtu <= 1500:
+                raise ValueError(f"{path}: MTU must be 1280-1500")
+    if not addresses:
+        raise ValueError(f"{path}: [Interface] needs an IPv4 Address")
+    return {"settings": "\n".join(settings) + "\n", "addresses": addresses,
+            "dns": dns or [ipaddress.IPv4Address("1.1.1.1")], "mtu": mtu}
+
+
+def check_network(subnet, wireguard):
+    if wireguard:
+        if interface_exists(WG):
+            raise ValueError(f"{WG} already exists. See the README.")
+        for interface in wireguard["addresses"]:
+            if subnet.overlaps(interface.network):
+                raise ValueError(f"Hotspot subnet {subnet} overlaps WireGuard address {interface}. Choose --subnet.")
     if interface_exists(AP) or run("nft", "list", "table", "inet", TABLE, check=False).returncode == 0:
         raise ValueError(f"{AP} or the {TABLE} firewall table already exists. See the README.")
     routes = json.loads(run("ip", "-j", "-4", "route", "show", "table", "all").stdout)
@@ -104,11 +155,24 @@ def proxy_config(args, address, password):
     }
 
 
-def firewall_rules(subnet, udp):
+def dhcp_match(subnet):
+    return f"ip daddr {{ {subnet[1]}, 255.255.255.255 }} udp sport 68 udp dport 67"
+
+
+def socks_firewall(subnet, udp):
     gateway = subnet[1]
-    dhcp = f"ip daddr {{ {gateway}, 255.255.255.255 }} udp sport 68 udp dport 67"
+    dhcp = dhcp_match(subnet)
     intercept = f"tproxy ip to 127.0.0.1:{TPROXY_PORT} meta mark set meta mark | {MARK} accept"
     protocols = "{ tcp, udp }" if udp else "tcp"
+    # nftables cannot reject in prerouting. Redirecting unproxied UDP to the gateway lets the
+    # input chain answer with port unreachable, so QUIC falls back to TCP without a timeout.
+    unproxied_udp = "" if udp else "meta l4proto udp accept"
+    redirect_udp = "" if udp else f"""
+    chain dstnat {{
+        type nat hook prerouting priority dstnat; policy accept;
+        iifname "{AP}" meta l4proto udp th dport != 53 fib daddr type unicast dnat ip to {gateway}
+    }}"""
+    reject_udp = "" if udp else f'iifname "{AP}" meta l4proto udp ct status dnat reject'
     return f"""table inet {TABLE} {{
     chain prerouting {{
         type filter hook prerouting priority mangle; policy accept;
@@ -122,12 +186,14 @@ def firewall_rules(subnet, udp):
         meta l4proto {{ tcp, udp }} th dport 53 {intercept}
         fib daddr type local drop
         meta l4proto {protocols} {intercept}
+        {unproxied_udp}
         counter drop
-    }}
+    }}{redirect_udp}
     chain input {{
         type filter hook input priority filter; policy accept;
         iifname "{AP}" {dhcp} accept
         iifname "{AP}" meta mark & {MARK} == {MARK} accept
+        {reject_udp}
         iifname "{AP}" counter drop
     }}
     chain forward {{
@@ -143,10 +209,58 @@ def firewall_rules(subnet, udp):
 """
 
 
-def write_configs(directory, args, subnet, channel, ssid, psk, proxy_ip, password):
+def wireguard_firewall(subnet):
+    dhcp = dhcp_match(subnet)
+    clamp = "tcp flags syn / syn,rst tcp option maxseg size set rt mtu"
+    return f"""table inet {TABLE} {{
+    chain prerouting {{
+        type filter hook prerouting priority mangle; policy accept;
+        iifname "{AP}" jump hotspot
+    }}
+    chain hotspot {{
+        {dhcp} accept
+        meta nfproto != ipv4 drop
+        ip saddr != {subnet} drop
+        fib daddr type {{ broadcast, multicast, local }} drop
+    }}
+    chain input {{
+        type filter hook input priority filter; policy accept;
+        iifname "{AP}" {dhcp} accept
+        iifname "{AP}" counter drop
+        iifname "{WG}" ct state != {{ established, related }} counter drop
+    }}
+    chain forward {{
+        type filter hook forward priority filter; policy accept;
+        iifname "{AP}" oifname "{WG}" {clamp}
+        iifname "{WG}" oifname "{AP}" {clamp}
+        iifname "{AP}" oifname "{WG}" accept
+        iifname "{WG}" oifname "{AP}" ct state {{ established, related }} accept
+        iifname {{ "{AP}", "{WG}" }} counter drop
+        oifname {{ "{AP}", "{WG}" }} counter drop
+    }}
+    chain srcnat {{
+        type nat hook postrouting priority srcnat; policy accept;
+        iifname "{AP}" oifname "{WG}" masquerade
+    }}
+    chain output {{
+        type filter hook output priority filter; policy accept;
+        oifname "{AP}" meta nfproto ipv6 drop
+    }}
+}}
+"""
+
+
+def write_configs(directory, args, subnet, channel, ssid, psk, proxy_ip, password, wireguard):
     gateway = subnet[1]
-    (directory / "sing-box.json").write_text(json.dumps(proxy_config(args, proxy_ip, password)))
-    (directory / "firewall.nft").write_text(firewall_rules(subnet, args.udp))
+    if wireguard:
+        (directory / "wg.conf").write_text(wireguard["settings"])
+        (directory / "firewall.nft").write_text(wireguard_firewall(subnet))
+        dns = ",".join(map(str, wireguard["dns"]))
+        mtu = f"dhcp-option=option:mtu,{wireguard['mtu']}\n"
+    else:
+        (directory / "sing-box.json").write_text(json.dumps(proxy_config(args, proxy_ip, password)))
+        (directory / "firewall.nft").write_text(socks_firewall(subnet, args.udp))
+        dns, mtu = gateway, ""
     (directory / "dnsmasq.conf").write_text(f"""port=0
 interface={AP}
 except-interface=lo
@@ -156,8 +270,8 @@ dhcp-authoritative
 leasefile-ro
 dhcp-range={subnet[20]},{subnet[240]},{subnet.netmask},1h
 dhcp-option=option:router,{gateway}
-dhcp-option=option:dns-server,{gateway}
-""")
+dhcp-option=option:dns-server,{dns}
+{mtu}""")
     country = f"country_code={args.country}\nieee80211d=1\n" if args.country else ""
     (directory / "hostapd.conf").write_text(f"""interface={AP}
 driver=nl80211
@@ -181,15 +295,15 @@ def remove_firewall():
     run("nft", "delete", "table", "inet", TABLE)
 
 
-def remove_ufw_exception(iptables, rule):
-    result = run(*iptables, "-D", "INPUT", *rule, check=False)
+def remove_ufw_exception(iptables, chain, rule):
+    result = run(*iptables, "-D", chain, *rule, check=False)
     if result.returncode != 0:
         # A UFW reload may have removed the rule already.
-        if run(*iptables, "-C", "INPUT", *rule, check=False).returncode != 1:
+        if run(*iptables, "-C", chain, *rule, check=False).returncode != 1:
             result.check_returncode()
 
 
-def add_ufw_exceptions(cleanup, subnet):
+def add_ufw_exceptions(cleanup, subnet, wireguard):
     if not shutil.which("iptables"):
         return
     iptables = ("iptables", "-w", "5")
@@ -198,19 +312,52 @@ def add_ufw_exceptions(cleanup, subnet):
 
     # UFW's input chain must also accept these packets. The nftables guard still applies.
     dhcp = ("-p", "udp", "--sport", "68", "--dport", "67")
-    for match in (
-        (*dhcp, "-d", str(subnet[1])),
-        (*dhcp, "-d", "255.255.255.255"),
-        ("-s", str(subnet), "-m", "mark", "--mark", f"{MARK}/{MARK}"),
-    ):
-        rule = ("-i", AP, *match, "-m", "comment", "--comment", TABLE, "-j", "ACCEPT")
-        run(*iptables, "-I", "INPUT", *rule)
-        cleanup.callback(remove_ufw_exception, iptables, rule)
+    exceptions = [
+        ("INPUT", ("-i", AP, *dhcp, "-d", str(subnet[1]))),
+        ("INPUT", ("-i", AP, *dhcp, "-d", "255.255.255.255")),
+    ]
+    if wireguard:
+        exceptions += [
+            ("FORWARD", ("-i", AP, "-o", WG, "-s", str(subnet))),
+            ("FORWARD", ("-i", WG, "-o", AP, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED")),
+        ]
+    else:
+        exceptions += [
+            ("INPUT", ("-i", AP, "-s", str(subnet), "-m", "mark", "--mark", f"{MARK}/{MARK}")),
+            ("INPUT", ("-i", AP, "-p", "udp", "-m", "conntrack", "--ctstate", "DNAT")),
+        ]
+    for chain, match in exceptions:
+        rule = (*match, "-m", "comment", "--comment", TABLE, "-j", "ACCEPT")
+        run(*iptables, "-I", chain, *rule)
+        cleanup.callback(remove_ufw_exception, iptables, chain, rule)
 
 
 def remove_ap():
     if interface_exists(AP):
         run("iw", "dev", AP, "del")
+
+
+def remove_wireguard():
+    if interface_exists(WG):
+        run("ip", "link", "del", "dev", WG)
+
+
+def start_wireguard(cleanup, directory, wireguard):
+    run("ip", "link", "add", "dev", WG, "type", "wireguard")
+    cleanup.callback(remove_wireguard)
+    run("wg", "setconf", WG, directory / "wg.conf")
+    for interface in wireguard["addresses"]:
+        run("ip", "-4", "addr", "add", str(interface), "dev", WG)
+    run("ip", "link", "set", "dev", WG, "mtu", str(wireguard["mtu"]), "up")
+    # Replies arrive on the tunnel from addresses the main table routes via the uplink.
+    Path("/proc/sys/net/ipv4/conf", WG, "rp_filter").write_text("2\n")
+
+
+def enable_forwarding(cleanup):
+    setting = Path("/proc/sys/net/ipv4/ip_forward")
+    previous = setting.read_text()
+    setting.write_text("1\n")
+    cleanup.callback(setting.write_text, previous)
 
 
 def stop_process(process):
@@ -223,12 +370,19 @@ def stop_process(process):
             process.wait()
 
 
-def run_hotspot(args, directory, subnet, channel, stopped):
-    route = ("local", "0.0.0.0/0", "dev", "lo", "table", ROUTE_TABLE)
-    rule = ("priority", RULE_PRIORITY, "iif", AP, "fwmark", f"{MARK}/{MARK}", "lookup", ROUTE_TABLE)
+def run_hotspot(args, directory, subnet, channel, stopped, wireguard):
+    if wireguard:
+        # The unreachable fallback keeps clients off the uplink if the tunnel interface vanishes.
+        routes = [("unreachable", "default", "metric", "4096", "table", ROUTE_TABLE),
+                  ("default", "dev", WG, "table", ROUTE_TABLE)]
+        rule = ("priority", RULE_PRIORITY, "iif", AP, "lookup", ROUTE_TABLE)
+    else:
+        routes = [("local", "0.0.0.0/0", "dev", "lo", "table", ROUTE_TABLE)]
+        rule = ("priority", RULE_PRIORITY, "iif", AP, "fwmark", f"{MARK}/{MARK}", "lookup", ROUTE_TABLE)
     config = directory / "sing-box.json"
     firewall = directory / "firewall.nft"
-    run("sing-box", "check", "-c", config)
+    if not wireguard:
+        run("sing-box", "check", "-c", config)
     run("dnsmasq", "--test", f"--conf-file={directory / 'dnsmasq.conf'}")
     if stopped.is_set():
         return
@@ -237,7 +391,9 @@ def run_hotspot(args, directory, subnet, channel, stopped):
         # Install the traffic guard before the AP exists. Tear down the AP first.
         run("nft", "-f", firewall)
         cleanup.callback(remove_firewall)
-        add_ufw_exceptions(cleanup, subnet)
+        add_ufw_exceptions(cleanup, subnet, wireguard)
+        if wireguard:
+            start_wireguard(cleanup, directory, wireguard)
         run("iw", "dev", args.wifi, "interface", "add", AP, "type", "__ap")
         cleanup.callback(remove_ap)
         if shutil.which("nmcli") and run("nmcli", "-t", "-f", "RUNNING", "general",
@@ -246,17 +402,21 @@ def run_hotspot(args, directory, subnet, channel, stopped):
             # NetworkManager may have switched the new interface to client mode.
             run("iw", "dev", AP, "set", "type", "__ap")
 
-        run("ip", "-4", "route", "add", *route)
-        cleanup.callback(run, "ip", "-4", "route", "del", *route)
+        for route in routes:
+            run("ip", "-4", "route", "add", *route)
+            cleanup.callback(run, "ip", "-4", "route", "del", *route)
         run("ip", "-4", "rule", "add", *rule)
         cleanup.callback(run, "ip", "-4", "rule", "del", *rule)
         run("ip", "-4", "addr", "add", f"{subnet[1]}/{subnet.prefixlen}",
             "broadcast", "+", "dev", AP)
         run("ip", "link", "set", "dev", AP, "up")
+        if wireguard:
+            enable_forwarding(cleanup)
 
         children = []
+        commands = [] if wireguard else [("sing-box", "run", "-c", config)]
         for command in (
-            ("sing-box", "run", "-c", config),
+            *commands,
             ("dnsmasq", "--keep-in-foreground", "--log-facility=-",
              f"--conf-file={directory / 'dnsmasq.conf'}"),
             ("hostapd", directory / "hostapd.conf"),
@@ -304,6 +464,9 @@ def parse_args():
     proxy.add_argument("--proxy", type=parse_proxy, metavar="HOST:PORT:USER:PASS",
                        help="SOCKS5 endpoint and credentials, with brackets around IPv6 addresses")
     proxy.add_argument("--proxy-host", help="SOCKS5 server hostname or IP address")
+    proxy.add_argument("--wireguard", type=Path, metavar="WG_CONF",
+                       help="wg-quick style config for a WireGuard exit you control. "
+                            "Clients' IPv4 traffic is routed end to end instead of proxied.")
     parser.add_argument("--proxy-port", type=int, help="SOCKS5 port (default: 1080)")
     parser.add_argument("--proxy-user", help="SOCKS5 username. Prompts for its password.")
     parser.add_argument("--ssid", default="SOCKS Hotspot")
@@ -315,7 +478,10 @@ def parse_args():
     parser.add_argument("--udp", action="store_true", help="relay other UDP via SOCKS5 UDP ASSOCIATE")
     args = parser.parse_args()
     args.proxy_password = None
-    if args.proxy is not None:
+    if args.wireguard is not None:
+        if args.proxy_port is not None or args.proxy_user is not None or args.udp:
+            parser.error("--wireguard cannot be combined with --proxy-port, --proxy-user or --udp")
+    elif args.proxy is not None:
         if args.proxy_port is not None or args.proxy_user is not None:
             parser.error("--proxy cannot be combined with --proxy-port or --proxy-user")
         args.proxy_host, args.proxy_port, args.proxy_user, args.proxy_password = args.proxy
@@ -325,7 +491,7 @@ def parse_args():
         args.proxy_port = 1080
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}", args.wifi) or args.wifi == AP:
         parser.error("invalid Wi-Fi interface name")
-    if not 1 <= args.proxy_port <= 65535:
+    if args.proxy_port is not None and not 1 <= args.proxy_port <= 65535:
         parser.error("SOCKS5 port must be 1–65535")
     if args.proxy_user is not None and not 1 <= len(args.proxy_user.encode()) <= 255:
         parser.error("SOCKS5 username must be 1–255 bytes")
@@ -342,7 +508,8 @@ def main():
     args = parse_args()
     if sys.platform != "linux" or os.geteuid() != 0:
         raise ValueError("Run this script as root on Linux (for example with sudo).")
-    required = ("ip", "iw", "nft", "hostapd", "hostapd_cli", "dnsmasq", "sing-box")
+    required = ("ip", "iw", "nft", "hostapd", "hostapd_cli", "dnsmasq",
+                "wg" if args.wireguard else "sing-box")
     missing = [name for name in required if not shutil.which(name)]
     if missing:
         raise ValueError("Missing commands: " + ", ".join(missing))
@@ -353,9 +520,10 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError("Another wlan-socks instance is running.") from None
-        check_network(args.subnet)
+        wireguard = parse_wireguard(args.wireguard) if args.wireguard else None
+        check_network(args.subnet, wireguard)
         channel = wifi_channel(args.wifi, args.channel)
-        proxy_ip = resolve_proxy(args.proxy_host, args.proxy_port)
+        proxy_ip = None if wireguard else resolve_proxy(args.proxy_host, args.proxy_port)
         warnings.simplefilter("error", getpass.GetPassWarning)
         wifi_password = getpass.getpass("Hotspot WPA2 passphrase: ")
         if not 8 <= len(wifi_password) <= 63 or not all(" " <= c <= "~" for c in wifi_password):
@@ -373,8 +541,9 @@ def main():
             signal.signal(signum, lambda *_: stopped.set())
         with tempfile.TemporaryDirectory(prefix="wlan-socks-", dir="/run") as path:
             directory = Path(path)
-            write_configs(directory, args, args.subnet, channel, ssid, psk, proxy_ip, proxy_password)
-            run_hotspot(args, directory, args.subnet, channel, stopped)
+            write_configs(directory, args, args.subnet, channel, ssid, psk, proxy_ip, proxy_password,
+                          wireguard)
+            run_hotspot(args, directory, args.subnet, channel, stopped, wireguard)
 
 
 if __name__ == "__main__":

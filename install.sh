@@ -46,4 +46,4 @@ if ! command -v systemd-sysusers >/dev/null; then
     apt-get install -y --no-remove systemd-standalone-sysusers
 fi
 
-apt-get install -y python3 iproute2 iw nftables hostapd dnsmasq-base ca-certificates sing-box
+apt-get install -y python3 iproute2 iw nftables hostapd dnsmasq-base ca-certificates sing-box wireguard-tools
